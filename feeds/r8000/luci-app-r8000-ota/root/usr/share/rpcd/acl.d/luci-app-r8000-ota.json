@@ -1,0 +1,21 @@
+{
+	"luci-app-r8000-ota": {
+		"description": "Grant access to firmware updates (r8000-ota)",
+		"read": {
+			"file": {
+				"/usr/sbin/r8000-ota status": [ "exec" ],
+				"/usr/sbin/r8000-ota list": [ "exec" ],
+				"/usr/sbin/r8000-ota check": [ "exec" ],
+				"/usr/sbin/r8000-ota notice": [ "exec" ],
+				"/usr/sbin/r8000-ota details *": [ "exec" ]
+			},
+			"uci": [ "r8000-ota" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/r8000-ota start *": [ "exec" ]
+			},
+			"uci": [ "r8000-ota" ]
+		}
+	}
+}

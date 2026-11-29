@@ -16,7 +16,8 @@ OpenWrt build recipe for the **Netgear R8000** with board-specific Wi-Fi fixes, 
 |---|---|
 | Builds (compiles, patches apply, packages resolve) | Tested |
 | 5 GHz NVRAM fix (`patches/0001`) & multi-SSID fallback (`patches/0002`) | Tested |
-| BCM43602 offloads, hardware DFS, live survey & WPA3-SAE (`patches/0005`, `tools/bcm43602-sae-patch`) | Tested (driver + Cortex-R4 TCAM patch; client WPA3 handshake test pending) |
+| BCM43602 offloads, hardware DFS, live survey & WPA3-SAE (`patches/0005`, `tools/bcm43602-sae-patch`) | Tested (WPA3-SAE H2E + 802.11w PMF verified live over-the-air) |
+| One-click OTA firmware updater (`r8000-ota`, `luci-app-r8000-ota`) | Included (LuCI *System > Firmware Update* + Dashboard update notice + CLI) |
 | Kernel 6.18 3rd Wi-Fi radio PCIe BAR fix (`patches/0004`) | Tested |
 | Broadcom Northstar Hardware Flow Accelerator (`patches/0003`) | Tested (~940 Mbit/s @ ~100% CPU idle, 742 Mbit/s @ MSS 300) |
 | Wi-Fi IRQ balancing (`r8000-wifi-irq`) | Tested |
@@ -32,6 +33,7 @@ OpenWrt build recipe for the **Netgear R8000** with board-specific Wi-Fi fixes, 
 - **Hardware Flow Accelerator (`patches/0003`):** Enables switch port 5 as the Northstar Flow Accelerator trap port alongside 2 Gbps IMP0 port 8 (`eth2`). See [docs/experimental-hw-offload-branch.md](docs/experimental-hw-offload-branch.md).
 - **3rd Wi-Fi radio PCIe BAR fix (`patches/0004`):** Fixes kernel 6.18 `pbus_size_mem()` window sizing for the PLX switch so all three BCM43602 radios initialize.
 - **Wi-Fi IRQ balancing (`overlays/common`):** Pins `pcie0` (5 GHz High) to CPU0 and `pcie1` (2.4 GHz + 5 GHz Low) to CPU1.
+- **One-click OTA firmware updater (`feeds/r8000/`):** LuCI *System > Firmware Update* page (`luci-app-r8000-ota`), Dashboard update notice, and `r8000-ota` CLI to check GitHub releases, inspect source/package changes, verify `sha256sums` (plus optional `usign` signatures) and `sysupgrade -T`, and flash in one click while keeping your configuration.
 - **Modernized LuCI web UI (`configs/base.packages`, `overlays/common`):** LuCI over HTTPS with the official **Footstrap** theme (set as default once on fresh installs or Bootstrap, preserving custom theme choices) and **LuCI Dashboard** as the status landing page.
 - **Dynamic SQM & radio watchdog (`overlays/common`):** Auto-configured `cake` queue (shipped disabled until you set your bandwidth) and a `brcmfmac` wedge-recovery watchdog. See [docs/known-issues.md](docs/known-issues.md).
 - **`unifi-openwrt` dependencies (`configs/r8000.config`, `configs/base.packages`):** Full `wpad-openssl`, `hostapd-utils`, `kmod-nft-bridge`, and `kmod-veth`. See [docs/unifi-adoption.md](docs/unifi-adoption.md).
@@ -50,17 +52,18 @@ OpenWrt build recipe for the **Netgear R8000** with board-specific Wi-Fi fixes, 
 ## Installing & Upgrading
 
 - **From stock Netgear firmware:** Follow the [OpenWrt Netgear R8000 wiki](https://openwrt.org/toh/netgear/r8000) to flash the `.chk` image.
-- **From OpenWrt:** Back up with `sysupgrade -b backup.tar.gz`, verify `sha256sums`, and flash via `sysupgrade` or LuCI (*System > Backup / Flash Firmware*).
+- **From OpenWrt (one-click OTA):** Open LuCI **System → Firmware Update** (or run `r8000-ota upgrade` over SSH) to see available GitHub releases, review source/package diffs, and download, verify, and flash in one click. To enable `usign` signature verification on releases, commit your public key at `keys/release.pub`, add the matching secret key as the `USIGN_SECRET_KEY` repository secret, and turn off *Allow unsigned releases* in settings.
+- **From OpenWrt (manual):** Back up with `sysupgrade -b backup.tar.gz`, verify `sha256sums`, and flash via `sysupgrade` or LuCI (*System > Backup / Flash Firmware*).
 
 > [!NOTE]
-> This device has no A/B partition or automatic rollback, and releases are not cryptographically signed. Verify `sha256sums` before flashing. Manually installed packages are not kept across `sysupgrade` — add them to a profile in `profiles/*.packages` to include them in the image.
+> This device has a single firmware slot (no A/B partition or automatic rollback). Manually installed packages are not kept across `sysupgrade` — add them to a profile in `profiles/*.packages` to include them in the image.
 
 ## Packages & Profiles
 
 | Layer | File | Contents |
 |---|---|---|
 | Base | `configs/r8000.config` | Target selection, `wpad-openssl` |
-| Every profile | `configs/base.packages` | LuCI (`luci-ssl-openssl`, `luci-theme-footstrap`, `luci-mod-dashboard`), `unifi-openwrt` dependencies, SQM, diagnostics |
+| Every profile | `configs/base.packages` | One-click OTA updater (`r8000-ota`, `luci-app-r8000-ota`), LuCI (`luci-ssl-openssl`, `luci-theme-footstrap`, `luci-mod-dashboard`), `unifi-openwrt` dependencies, SQM, diagnostics |
 | Profile | `profiles/<name>.packages` | Additions or exclusions (`-package-name`) |
 
 Built-in profiles:
@@ -98,11 +101,12 @@ patches/                   board and kernel patches
 configs/r8000.config       base diffconfig (target, full wpad)
 configs/base.packages      packages included in every profile
 profiles/                  package profiles (default, minimal)
+feeds/r8000/               local packages (r8000-ota, luci-app-r8000-ota)
 overlays/common/           root filesystem overlay (UI defaults, offload, IRQ, SQM, watchdog)
 docs/                      bcm43602-modernization.md, ctf-fa.md, overclock.md,
                            unifi-adoption.md, known-issues.md,
                            experimental-hw-offload-branch.md
-scripts/                   build.sh, bump-upstream.sh, profile.sh, router-packages.sh
+scripts/                   build.sh, bump-upstream.sh, profile.sh, router-packages.sh, versions.py
 tools/                     validate-images.sh, bcm43602-sae-patch/
 .github/workflows/         GitHub Actions build and release
 ```

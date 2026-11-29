@@ -163,6 +163,8 @@ jobs:
         env:
           CHANGED: ${{ needs.plan.outputs.changed }}
           COMMITS: ${{ needs.plan.outputs.commits }}
+          OTA_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ env.PUBLISH != 'none' && needs.plan.outputs.tag || '' }}
         run: |
           args=()
           for p in $PROFILES; do args+=(--profile "$p"); done
@@ -198,10 +200,27 @@ jobs:
             done
             cp "out/$p/config.full" "release/config-$p.txt"
             cp "out/$p/build-info" "release/build-info-$p.txt"
+            cp "out/$p/versions.json" "release/versions-$p.json"
           done
           (cd release && sha256sum -- * | sort -k2) > sha256sums
           mv sha256sums release/
           cat release/sha256sums
+
+      - name: Sign checksums
+        if: steps.build.outputs.skip != 'true'
+        env:
+          USIGN_SECRET_KEY: ${{ secrets.USIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$USIGN_SECRET_KEY" ] || [ ! -s keys/release.pub ]; then
+            echo "::notice::USIGN_SECRET_KEY or keys/release.pub not configured; publishing unsigned checksums"
+            exit 0
+          fi
+          umask 077
+          key=$(printf '%s\n' "$USIGN_SECRET_KEY" | tr -d '\r' | grep -v '^untrusted comment:' | tr -d ' \n')
+          printf 'untrusted comment: release key\n%s\n' "$key" > "$RUNNER_TEMP/release.sec"
+          build/openwrt/staging_dir/host/bin/usign -S -m release/sha256sums -s "$RUNNER_TEMP/release.sec"
+          rm -f "$RUNNER_TEMP/release.sec"
+          build/openwrt/staging_dir/host/bin/usign -V -m release/sha256sums -p keys/release.pub
 
       - name: Upload images
         if: steps.build.outputs.skip != 'true'
@@ -217,6 +236,7 @@ jobs:
           HELD: ${{ steps.build.outputs.held }}
           HELD_RELEASE: ${{ needs.plan.outputs.release }}
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           . upstream/openwrt.conf
           {
@@ -229,13 +249,26 @@ jobs:
               echo "- Held back: the newer upstream does not build with this repository yet; see the open \`upstream-held\` issue."
             fi
             echo
+            prev=$(gh release list --limit 30 --exclude-drafts --json tagName --jq '.[].tagName' | grep -vxF "$TAG" | head -n1 || true)
+            sources=()
+            if [ -n "$prev" ]; then
+              for p in $PROFILES; do
+                if gh release download "$prev" -p "versions-$p.json" -O "$RUNNER_TEMP/prev-$p.json" 2>/dev/null; then
+                  python3 scripts/versions.py notes "release/versions-$p.json" "$RUNNER_TEMP/prev-$p.json" "$prev" \
+                    --profile "$p" "${sources[@]}" configs/base.packages "profiles/$p.packages"
+                  sources=(--no-sources)
+                fi
+              done
+            fi
             echo "| File | Use |"
             echo "|---|---|"
-            echo "| \`*-<profile>*.chk\` | flash from the stock Netgear firmware, or sysupgrade/factory-reflash from OpenWrt (see the README) |"
+            echo "| \`*-<profile>-squashfs.chk\` | one-click OTA (\`System → Firmware Update\` / \`r8000-ota\`), \`sysupgrade\`, or stock Netgear Web UI flash |"
             echo
-            echo "**This release is not cryptographically signed.** There is no A/B or trial-boot firmware-update mechanism on this hardware (see the README); verify \`sha256sums\` against what you downloaded before flashing, same as any OpenWrt release."
-            echo
-            echo "Read the README before flashing: hardware-acceleration reality (no PPE/NSS-equivalent on this SoC), what is and is not verified on real hardware, the CTF/FA investigation (docs/ctf-fa.md), the overclock investigation (docs/overclock.md), and UniFi adoption (docs/unifi-adoption.md)."
+            if [ -f release/sha256sums.sig ]; then
+              echo "Checksums are signed with \`keys/release.pub\` (\`sha256sums.sig\`)."
+            else
+              echo "Checksums are verified over HTTPS via \`sha256sums\` (add \`keys/release.pub\` and \`USIGN_SECRET_KEY\` to enable \`usign\` signatures)."
+            fi
             echo
             echo '```'
             cat release/sha256sums

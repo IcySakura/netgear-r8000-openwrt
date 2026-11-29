@@ -1,0 +1,13 @@
+{
+	"admin/system/r8000-ota": {
+		"title": "Firmware Update",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "r8000-ota"
+		},
+		"depends": {
+			"acl": [ "luci-app-r8000-ota" ]
+		}
+	}
+}
