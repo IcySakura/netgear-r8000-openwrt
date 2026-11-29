@@ -51,6 +51,8 @@ export PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 . "$TOP/upstream/openwrt.conf"
 REPO_COMMIT=$(git -C "$TOP" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+OTA_REPO=${OTA_REPO:-}
+RELEASE_TAG=${RELEASE_TAG:-}
 
 # --- Source tree --------------------------------------------------------------
 if [ ! -d "$SRC/.git" ]; then
@@ -116,7 +118,10 @@ fi
 
 mkdir -p "$DL_DIR"
 [ -e dl ] || ln -s "$DL_DIR" dl
-cp "$TOP/upstream/feeds.conf" feeds.conf
+
+# This repository's own packages, as a local feed
+grep -v '^src-link r8000 ' "$TOP/upstream/feeds.conf" > feeds.conf
+echo "src-link r8000 $TOP/feeds/r8000" >> feeds.conf
 
 ./scripts/feeds update -a
 ./scripts/feeds install -a
@@ -130,9 +135,15 @@ for PROFILE in "${PROFILES[@]}"; do
 	mkdir -p files/etc/r8000
 	cp -a "$TOP/overlays/common/." files/
 	for o in "${OVERLAYS[@]}"; do cp -a "$o/." files/; done
+	[ ! -s "$TOP/keys/release.pub" ] || cp "$TOP/keys/release.pub" files/etc/r8000/release.pub
 	cp "$TOP/profiles/$PROFILE.packages" files/etc/r8000/profile.packages
+	python3 -I "$TOP/scripts/versions.py" components \
+		"https://github.com/${OTA_REPO:-unknown/unknown}" "$(git -C "$TOP" rev-parse HEAD 2>/dev/null || echo unknown)" \
+		> files/etc/r8000/components.json
 	cat > files/etc/r8000/build-info <<-EOF
 		PROFILE=$PROFILE
+		RELEASE_TAG=$RELEASE_TAG
+		OTA_REPO=$OTA_REPO
 		REPO_COMMIT=$REPO_COMMIT
 		UPSTREAM_BRANCH=$OPENWRT_BRANCH
 		UPSTREAM_COMMIT=$OPENWRT_COMMIT
@@ -146,18 +157,48 @@ for PROFILE in "${PROFILES[@]}"; do
 	dropped=$(grep -E '^CONFIG_[A-Za-z0-9_-]+=' "$TOP/configs/r8000.config" | while read -r l; do
 		grep -qxF "$l" .config || echo "$l"; done)
 	[ -z "$dropped" ] || { echo "defconfig dropped from configs/r8000.config:" >&2; echo "$dropped" >&2; exit 1; }
+	# Only feeds OpenWrt publishes exist on downloads.openwrt.org; unset local feeds
+	# so apk update on the router does not fail on an unreachable repo URL.
+	for f in $(awk '/^src-/ { print $2 }' feeds.conf); do
+		case "$f" in packages|luci|routing|telephony|video) continue ;; esac
+		sed -i "s/^CONFIG_FEED_$f=y\$/# CONFIG_FEED_$f is not set/" .config
+	done
 	"$TOP/scripts/profile.sh" check .config "$TOP/configs/base.packages" "$TOP/profiles/$PROFILE.packages"
 
 	rm -f "$BIN"/*netgear_r8000*
 	make -j"$JOBS" download
+	if [ -f "$TOP/tools/bcm43602-sae-patch/patch_fw.py" ]; then
+		make -j"$JOBS" tools/install toolchain/install package/firmware/linux-firmware/compile
+		TC_BIN=$(echo staging_dir/toolchain-*/bin)
+		STOCK_FW=$(echo staging_dir/target-*/root-bcm53xx/lib/firmware/brcm/brcmfmac43602-pcie.bin)
+		if [ -f "$STOCK_FW" ]; then
+			PATCH_TMP=$(mktemp -d)
+			STAGING_DIR="$SRC/staging_dir" "$TC_BIN"/*-gcc -mcpu=cortex-r4 -mthumb -Os \
+				-ffreestanding -nostdlib -fno-builtin -fno-pie -fno-stack-protector \
+				-T "$TOP/tools/bcm43602-sae-patch/sae_patch.ld" \
+				"$TOP/tools/bcm43602-sae-patch/sae_patch.c" -o "$PATCH_TMP/sae_patch.elf"
+			"$TC_BIN"/*-objcopy -O binary "$PATCH_TMP/sae_patch.elf" "$PATCH_TMP/sae_patch.bin"
+			mkdir -p files/lib/firmware/brcm
+			python3 "$TOP/tools/bcm43602-sae-patch/patch_fw.py" \
+				"$STOCK_FW" "$PATCH_TMP/sae_patch.elf" "$PATCH_TMP/sae_patch.bin" \
+				"$(echo "$TC_BIN"/*-nm)" files/lib/firmware/brcm/brcmfmac43602-pcie.bin
+			rm -rf "$PATCH_TMP"
+		fi
+	fi
 	make -j"$JOBS" || make -j1 V=s
 
 	dest=$OUT/$PROFILE
 	rm -rf "$dest"
 	mkdir -p "$dest"
-	cp "$BIN"/*netgear_r8000* "$BIN"/profiles.json "$dest"/ 2>/dev/null || cp "$BIN"/*netgear_r8000* "$dest"/
+	for f in "$BIN"/*netgear_r8000*.chk "$BIN"/*netgear_r8000*.trx; do
+		[ -f "$f" ] && cp "$f" "$dest"/
+	done
+	[ -f "$BIN/profiles.json" ] && cp "$BIN/profiles.json" "$dest"/
 	cp .config "$dest/config.full"
 	cp files/etc/r8000/build-info "$dest/build-info"
+	MANIFEST=$(ls "$BIN"/*netgear_r8000.manifest 2>/dev/null | head -n1 || true)
+	python3 -I "$TOP/scripts/versions.py" versions files/etc/r8000/components.json \
+		"${MANIFEST:-/dev/null}" "$PROFILE" "$RELEASE_TAG" > "$dest/versions.json"
 	(cd "$dest" && sha256sum -- *netgear_r8000* > sha256sums)
 
 	"$TOP/tools/validate-images.sh" "$dest"

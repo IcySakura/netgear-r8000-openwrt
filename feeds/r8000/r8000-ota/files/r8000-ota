@@ -1,0 +1,371 @@
+#!/bin/sh
+# Over-the-air firmware updates from the GitHub releases of a build repository.
+#
+#   r8000-ota status              installed firmware and job state (JSON)
+#   r8000-ota list                releases on the channel, newest first (JSON)
+#   r8000-ota check               the newest release on the channel (JSON)
+#   r8000-ota notice              the same for the Dashboard's update notice,
+#                                 from a release list up to 6 hours old (JSON)
+#   r8000-ota details [TAG]       what installing a release would change (JSON)
+#   r8000-ota upgrade [-y] [TAG]  download, verify and flash a release
+#                                 (default: the newest on the channel)
+#   r8000-ota start [TAG]         the same, detached (used by LuCI); see "status"
+#
+# Channels: "stable" offers the releases that are not marked as pre-releases
+# on GitHub, "testing" offers all of them.
+#
+# Settings: /etc/config/r8000-ota. The release repository defaults to the one
+# that built the running image (OTA_REPO in /etc/r8000/build-info).
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+
+BUILD_INFO=/etc/r8000/build-info
+WORK=/tmp/r8000-ota
+JOB=$WORK/job
+HISTORY=/etc/r8000-ota/history
+
+die() {
+	echo "r8000-ota: $*" >&2
+	[ -n "$IN_JOB" ] && job_set error "$*"
+	exit 1
+}
+
+info() {
+	grep "^$1=" "$BUILD_INFO" 2>/dev/null | cut -d= -f2-
+}
+
+# Name of the running firmware for messages
+version() {
+	local tag=$(info RELEASE_TAG)
+
+	echo "${tag:-the local build from $(info BUILD_DATE)}"
+}
+
+load_config() {
+	config_load r8000-ota
+	config_get REPO main repo
+	config_get PUBKEY main pubkey /etc/r8000/release.pub
+	config_get CHANNEL main channel testing
+	config_get_bool ALLOW_UNSIGNED main allow_unsigned 1
+	config_get_bool NOTIFY main notify 1
+	[ -n "$REPO" ] || REPO=$(info OTA_REPO)
+	PROFILE=$(info PROFILE)
+}
+
+job_set() {
+	mkdir -p "$WORK"
+	printf '%s\n%s\n' "$1" "$2" > "$JOB.tmp" && mv "$JOB.tmp" "$JOB"
+	logger -t r8000-ota "$1${2:+: $2}"
+}
+
+# Update history: one line per event, "<epoch>\t<event>\t<release>\t<text>"
+history_add() {
+	mkdir -p "${HISTORY%/*}"
+	printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "${2:--}" "$3" >> "$HISTORY"
+	tail -n 50 "$HISTORY" > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"
+}
+
+# Into "$2.part" first: another command may be reading the old file. Uses curl
+# rather than uclient-fetch so large GitHub response headers never stall.
+fetch() {
+	curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 30 --retry 2 \
+		-o "$2.part" "$1" && mv "$2.part" "$2" || { rm -f "$2.part"; return 1; }
+}
+
+# The release list; with $1, one fetched up to $1 seconds ago will do
+fetch_releases() {
+	local list=$WORK/releases.json age
+
+	[ -n "$REPO" ] || die "no release repository configured (r8000-ota.main.repo)"
+	[ -n "$PROFILE" ] || die "unknown image profile (no PROFILE in $BUILD_INFO)"
+	mkdir -p "$WORK"
+	if [ -n "$1" ] && [ -s "$list" ] && [ "$(cat "$list.repo" 2>/dev/null)" = "$REPO" ]; then
+		age=$(($(date +%s) - $(date -r "$list" +%s)))
+		[ "$age" -ge 0 ] && [ "$age" -lt "$1" ] && return 0
+	fi
+	fetch "https://api.github.com/repos/$REPO/releases?per_page=30" "$list" ||
+		die "cannot fetch the release list of $REPO"
+	echo "$REPO" > "$list.repo"
+}
+
+# Release number $1 of the list (newest first) -> REL_*; fails past the end
+rel_load() {
+	local T= D= P= R= U= A=
+
+	eval "$(jsonfilter -i "$WORK/releases.json" -e "T=@[$1].tag_name" -e "D=@[$1].published_at" \
+		-e "P=@[$1].prerelease" -e "R=@[$1].draft" -e "U=@[$1].html_url" -e "A=@[$1].assets[*].name" 2>/dev/null)"
+	[ -n "$T" ] || return 1
+
+	REL_TAG=$T REL_DATE=$D REL_URL=$U REL_DRAFT=$R
+	REL_CHANNEL=stable
+	case "$P" in 1|true) REL_CHANNEL=testing ;; esac
+	A=$(echo $A | tr ' ' '\n')
+	REL_IMAGE=$(echo "$A" | grep -e "-$PROFILE-squashfs\.chk$" | head -n1)
+	REL_SIGNED=0
+	echo "$A" | grep -qx sha256sums.sig && REL_SIGNED=1
+	REL_SIZE=0
+	[ -z "$REL_IMAGE" ] ||
+		REL_SIZE=$(jsonfilter -i "$WORK/releases.json" -e "@[$1].assets[@.name='$REL_IMAGE'].size")
+	REL_BASE="https://github.com/$REPO/releases/download/$REL_TAG"
+}
+
+# Whether the loaded release is offered on the configured channel
+rel_offered() {
+	case "$REL_DRAFT" in 1|true) return 1 ;; esac
+	[ -n "$REL_IMAGE" ] && { [ "$CHANNEL" = testing ] || [ "$REL_CHANNEL" = stable ]; }
+}
+
+# "2026-11-28T23:42:05Z" -> 20261128234205
+datenum() {
+	echo "$1" | tr -cd 0-9
+}
+
+# Date of the installed release (its build date if it is not in the list)
+installed_date() {
+	local tag=$(info RELEASE_TAG) d=
+
+	[ -z "$tag" ] || d=$(jsonfilter -i "$WORK/releases.json" -e "@[@.tag_name='$tag'].published_at" 2>/dev/null)
+	echo "${d:-$(info BUILD_DATE)}"
+}
+
+# How the loaded release relates to the installed one: installed/newer/older
+rel_relation() {
+	local inst=$1
+
+	if [ -n "$(info RELEASE_TAG)" ] && [ "$REL_TAG" = "$(info RELEASE_TAG)" ]; then
+		echo installed
+	elif [ -n "$inst" ] && [ "$(datenum "$REL_DATE")" -gt "$(datenum "$inst")" ]; then
+		echo newer
+	elif [ -z "$inst" ]; then
+		echo newer
+	else
+		echo older
+	fi
+}
+
+# Release $1 (any channel), or the newest one on the channel -> REL_*;
+# $2: see fetch_releases
+find_release() {
+	local i=0
+
+	case "$1" in *[!A-Za-z0-9._-]*) die "bad release name: $1" ;; esac
+	fetch_releases "$2"
+	while rel_load $i; do
+		if [ -n "$1" ]; then
+			if [ "$REL_TAG" = "$1" ]; then
+				[ -n "$REL_IMAGE" ] || die "release $1 has no image for profile $PROFILE"
+				return 0
+			fi
+		elif rel_offered; then
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	[ -z "$1" ] || die "no release $1 among the 30 newest of $REPO"
+	die "no $CHANNEL release of $REPO has an image for profile $PROFILE"
+}
+
+json_add_release() {
+	json_add_string tag "$REL_TAG"
+	json_add_string date "$REL_DATE"
+	json_add_string url "$REL_URL"
+	json_add_string channel "$REL_CHANNEL"
+	json_add_string image "$REL_IMAGE"
+	json_add_int size "${REL_SIZE:-0}"
+	json_add_boolean signed "$REL_SIGNED"
+	json_add_string relation "$(rel_relation "$1")"
+}
+
+cmd_status() {
+	local state msg got=0
+
+	load_config
+
+	json_init
+	json_add_object installed
+	json_add_string tag "$(info RELEASE_TAG)"
+	json_add_string profile "$PROFILE"
+	json_add_string repo "$(info OTA_REPO)"
+	json_add_string commit "$(info REPO_COMMIT)"
+	json_add_string date "$(info BUILD_DATE)"
+	json_close_object
+	json_add_string repo "$REPO"
+
+	json_add_object job
+	if [ -s "$JOB" ]; then
+		state=$(sed -n 1p "$JOB")
+		msg=$(sed -n 2p "$JOB")
+		json_add_string state "$state"
+		json_add_string message "$msg"
+		if [ "$state" = downloading ]; then
+			got=$(ls -ln "$WORK/firmware.chk.part" "$WORK/firmware.chk" 2>/dev/null | awk '{s+=$5} END{print s+0}')
+			json_add_int received "$got"
+		fi
+	else
+		json_add_string state idle
+	fi
+	json_close_object
+
+	json_add_array history
+	# newest first
+	tail -n 10 "$HISTORY" 2>/dev/null | sed -n '1!G;h;$p' > "$WORK.history"
+	while IFS="$(printf '\t')" read -r time event tag text; do
+		[ -n "$time" ] || continue
+		json_add_object
+		json_add_int time "$time"
+		json_add_string event "$event"
+		json_add_string tag "$tag"
+		json_add_string text "$text"
+		json_close_object
+	done < "$WORK.history"
+	rm -f "$WORK.history"
+	json_close_array
+	json_dump
+}
+
+cmd_list() {
+	local i=0 inst
+
+	load_config
+	fetch_releases
+	inst=$(installed_date)
+
+	json_init
+	json_add_string repo "$REPO"
+	json_add_string channel "$CHANNEL"
+	json_add_string profile "$PROFILE"
+	json_add_string installed "$(info RELEASE_TAG)"
+	json_add_array releases
+	while rel_load $i; do
+		if rel_offered; then
+			json_add_object
+			json_add_release "$inst"
+			json_close_object
+		fi
+		i=$((i + 1))
+	done
+	json_close_array
+	json_dump
+}
+
+cmd_check() {
+	local relation inst
+
+	load_config
+	find_release
+	inst=$(installed_date)
+	relation=$(rel_relation "$inst")
+
+	json_init
+	json_add_string repo "$REPO"
+	json_add_string channel "$CHANNEL"
+	json_add_release "$inst"
+	json_add_string installed "$(info RELEASE_TAG)"
+	json_add_boolean update_available "$([ "$relation" = newer ] && echo 1 || echo 0)"
+	json_dump
+}
+
+cmd_notice() {
+	load_config
+	json_init
+	json_add_boolean enabled "$NOTIFY"
+	if [ "$NOTIFY" = 1 ]; then
+		find_release "" 21600
+		json_add_string installed "$(info RELEASE_TAG)"
+		json_add_object release
+		json_add_release "$(installed_date)"
+		json_close_object
+	fi
+	json_dump
+}
+
+cmd_details() {
+	local v
+
+	load_config
+	find_release "$1"
+	v=$WORK/versions.json
+	if ! fetch "$REL_BASE/versions-$PROFILE.json" "$v"; then
+		json_init
+		json_add_boolean available 0
+		json_add_string tag "$REL_TAG"
+		json_add_string url "$REL_URL"
+		json_dump
+		return 0
+	fi
+	ucode /usr/share/r8000-ota/details.uc "$v" /etc/r8000/components.json \
+		/etc/r8000/profile.packages "$REL_TAG" "$REL_URL" || die "cannot compare $REL_TAG with this firmware"
+}
+
+cmd_upgrade() {
+	local sum yes= tag=
+
+	[ "$1" = -y ] && { yes=1; shift; }
+	tag=$1
+	load_config
+
+	job_set checking "Looking up ${tag:-the newest $CHANNEL release} in $REPO"
+	find_release "$tag"
+	[ "$REL_SIGNED" = 1 ] || [ "$ALLOW_UNSIGNED" = 1 ] ||
+		die "release $REL_TAG is not signed (set r8000-ota.main.allow_unsigned=1 to accept that)"
+
+	if [ -z "$yes" ]; then
+		echo "Install $REL_TAG ($REL_IMAGE) from $REPO and reboot? [y/N]"
+		read -r answer
+		[ "$answer" = y ] || exit 1
+	fi
+
+	rm -f "$WORK/firmware.chk" "$WORK/sha256sums" "$WORK/sha256sums.sig" "$WORK/releases.json"
+	job_set downloading "$REL_TAG: $REL_IMAGE ($REL_SIZE bytes)"
+	fetch "$REL_BASE/sha256sums" "$WORK/sha256sums" || die "cannot download sha256sums"
+	fetch "$REL_BASE/$REL_IMAGE" "$WORK/firmware.chk" || die "cannot download $REL_IMAGE"
+
+	job_set verifying "$REL_TAG"
+	if [ "$REL_SIGNED" = 1 ]; then
+		if [ -s "$PUBKEY" ]; then
+			fetch "$REL_BASE/sha256sums.sig" "$WORK/sha256sums.sig" || die "cannot download sha256sums.sig"
+			usign -V -q -m "$WORK/sha256sums" -p "$PUBKEY" ||
+				die "the signature of $REL_TAG does not match $PUBKEY"
+		elif [ "$ALLOW_UNSIGNED" != 1 ]; then
+			die "no public key at $PUBKEY"
+		fi
+	fi
+	sum=$(awk -v f="$REL_IMAGE" '$2 == f || $2 == "*" f { print $1 }' "$WORK/sha256sums")
+	[ -n "$sum" ] || die "$REL_IMAGE is not listed in sha256sums"
+	[ "$(sha256sum "$WORK/firmware.chk" | cut -d' ' -f1)" = "$sum" ] ||
+		die "checksum mismatch for $REL_IMAGE"
+	sysupgrade -T "$WORK/firmware.chk" >/dev/null 2>&1 ||
+		die "sysupgrade rejects $REL_IMAGE (wrong board?)"
+
+	history_add install "$REL_TAG" "Installed $REL_TAG over $(version)"
+	job_set flashing "$REL_TAG: flashing firmware and rebooting"
+	sync
+	sysupgrade "$WORK/firmware.chk" || die "sysupgrade failed"
+}
+
+cmd_start() {
+	case "$1" in *[!A-Za-z0-9._-]*) die "bad release name: $1" ;; esac
+	mkdir -p "$WORK"
+	case "$(sed -n 1p "$JOB" 2>/dev/null)" in
+	checking|downloading|verifying|flashing) die "an update is already running" ;;
+	esac
+	job_set checking "Starting"
+	# Fully detached: rpcd (LuCI) would otherwise wait for the job
+	IN_JOB=1 start-stop-daemon -S -b -x /usr/sbin/r8000-ota -- upgrade -y $1
+	echo "started"
+}
+
+case "$1" in
+status) cmd_status ;;
+list) cmd_list ;;
+check) cmd_check ;;
+notice) cmd_notice ;;
+details) cmd_details "$2" ;;
+upgrade) shift; cmd_upgrade "$@" ;;
+start) cmd_start "$2" ;;
+*)
+	sed -n '2,/^$/s/^# \{0,1\}//p' "$0" >&2
+	exit 2
+	;;
+esac

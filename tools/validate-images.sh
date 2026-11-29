@@ -11,13 +11,10 @@ fail=0
 note() { echo "FAIL: $1" >&2; fail=1; }
 
 images=()
-for f in "$dir"/*netgear_r8000*; do
-	case "$f" in
-	*.manifest) continue ;; # a package list, not a flashable image - naturally a few KB
-	esac
-	images+=("$f")
+for f in "$dir"/*netgear_r8000*.chk "$dir"/*netgear_r8000*.trx; do
+	[ -e "$f" ] && images+=("$f")
 done
-if [ "${#images[@]}" = 0 ]; then
+if [ ${#images[@]} -eq 0 ]; then
 	note "no netgear_r8000 image files in $dir"
 else
 	for f in "${images[@]}"; do
@@ -31,7 +28,7 @@ else
 fi
 
 [ -s "$dir/sha256sums" ] || note "no sha256sums in $dir"
-if [ -s "$dir/sha256sums" ] && [ -e "${images[0]}" ]; then
+if [ -s "$dir/sha256sums" ] && [ ${#images[@]} -gt 0 ]; then
 	(cd "$dir" && sha256sum -c sha256sums >/dev/null 2>&1) || note "sha256sums does not match the images in $dir"
 fi
 

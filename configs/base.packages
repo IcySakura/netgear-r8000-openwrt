@@ -1,5 +1,13 @@
 # Packages in every profile (see scripts/profile.sh and profiles/*.packages).
 
+# One-click firmware updates from this repository's GitHub releases (feeds/r8000/):
+# System -> Firmware Update in LuCI, or "r8000-ota" on the command line.
+# To build without them, put these two lines in your profile:
+#   -luci-app-r8000-ota
+#   -r8000-ota
+r8000-ota
+luci-app-r8000-ota
+
 # Web UI: LuCI over HTTPS with the Footstrap theme (set as the default once
 # on routers still on Bootstrap via overlays/common/etc/uci-defaults/99-default-theme)
 # and LuCI's modern Dashboard status landing page. A profile can opt out of
