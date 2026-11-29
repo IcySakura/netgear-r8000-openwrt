@@ -47,7 +47,7 @@ load_config() {
 	config_get REPO main repo
 	config_get PUBKEY main pubkey /etc/r8000/release.pub
 	config_get CHANNEL main channel testing
-	config_get_bool ALLOW_UNSIGNED main allow_unsigned 1
+	config_get_bool ALLOW_UNSIGNED main allow_unsigned 0
 	config_get_bool NOTIFY main notify 1
 	[ -n "$REPO" ] || REPO=$(info OTA_REPO)
 	PROFILE=$(info PROFILE)
