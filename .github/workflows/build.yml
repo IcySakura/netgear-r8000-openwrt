@@ -8,7 +8,7 @@ on:
         type: string
         default: "default minimal"
       upstream:
-        description: "Upstream tree: the pinned commit, or the current openwrt-25.12 tip"
+        description: "Upstream tree: the pinned commit, or the current upstream branch tip"
         type: choice
         options: [pinned, latest]
         default: pinned
@@ -239,11 +239,13 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           . upstream/openwrt.conf
+          UPSTREAM_WEB=${OPENWRT_URL%.git}
+          UPSTREAM_SLUG=${UPSTREAM_WEB#https://github.com/}
           {
             echo "OpenWrt for the Netgear R8000, built from ${GITHUB_SHA::7}."
             echo
             echo "- Channel: **$PUBLISH**"
-            echo "- Upstream: [\`openwrt/openwrt\`](https://github.com/openwrt/openwrt) branch \`$OPENWRT_BRANCH\` @ [\`${OPENWRT_COMMIT::12}\`](https://github.com/openwrt/openwrt/commit/$OPENWRT_COMMIT)"
+            echo "- Upstream: [\`$UPSTREAM_SLUG\`]($UPSTREAM_WEB) branch \`$OPENWRT_BRANCH\` @ [\`${OPENWRT_COMMIT::12}\`]($UPSTREAM_WEB/commit/$OPENWRT_COMMIT)"
             echo "- Profiles: $PROFILES (see \`profiles/\`)"
             if [ "$HELD" = true ]; then
               echo "- Held back: the newer upstream does not build with this repository yet; see the open \`upstream-held\` issue."
