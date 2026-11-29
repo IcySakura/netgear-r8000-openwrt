@@ -126,24 +126,26 @@ static int sae_enabled_for_bss(void *bsscfg)
  * Forwards full 802.11 Auth frame (24-byte hdr + body) via WLC_E_AUTH_IND (4)
  * with auth_type = 3 (WLAN_AUTH_SAE).
  */
+static uint8_t sae_rx_frame[384];
+
 __attribute__((used))
 void sae_rx_auth_c(void *wlc, void *bsscfg, const uint8_t *hdr,
 		   const uint8_t *body, uint32_t body_len)
 {
-	uint8_t frame[384];
 	if (body_len < 6)
 		return;
-	if (body_len > sizeof(frame) - 24)
-		body_len = sizeof(frame) - 24;
-	my_memcpy(frame, hdr, 24);
-	my_memcpy(frame + 24, body, body_len);
+	if (body_len > sizeof(sae_rx_frame) - 24)
+		body_len = sizeof(sae_rx_frame) - 24;
+	my_memcpy(sae_rx_frame, hdr, 24);
+	my_memcpy(sae_rx_frame + 24, body, body_len);
 	/* WLC_E_AUTH_IND = 4, sa = hdr + 10, auth_type = 3 (SAE) */
-	fn_bss_event(wlc, bsscfg, 4, hdr + 10, 0, 0, 3, frame, 24 + body_len);
+	fn_bss_event(wlc, bsscfg, 4, hdr + 10, 0, 0, 3, sae_rx_frame, 24 + body_len);
 }
 
 /*
  * Assembly trampoline jumped to via TCAM slot 202 at ROM 0x34464:
- *   r4 = wlc, r5 = hdr, r6 = bsscfg, r8 = body, [sp + 456] = body_len
+ *   r4 = wlc, r6 = bsscfg, r8 = body, r9 = hdr + 10 (SA; r5 was zeroed at 0x34460),
+ *   [sp + 456] = body_len
  * Original instruction at 0x34464: ldrh.w r2, [r8, #2] (4 bytes)
  * If *(uint16_t *)r8 == 3 (WLAN_AUTH_SAE), forward to host and exit via 0x346a4.
  */
@@ -159,7 +161,7 @@ void sae_authresp_trampoline(void)
 		"str    r3, [sp, #0]\n"          /* arg5: body_len */
 		"mov    r0, r4\n"                /* arg1: wlc */
 		"mov    r1, r6\n"                /* arg2: bsscfg */
-		"mov    r2, r5\n"                /* arg3: hdr */
+		"sub.w  r2, r9, #10\n"           /* arg3: hdr (r9 = hdr + 10) */
 		"mov    r3, r8\n"                /* arg4: body */
 		"bl     sae_rx_auth_c\n"
 		"add    sp, #8\n"

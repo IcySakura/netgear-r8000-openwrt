@@ -28,7 +28,9 @@ FREE_POOL_BASE = 0x181650
 
 TCAM_START_REFS = [0x1de35c, 0x1de3ac, 0x1de4c8, 0x1de5e0]
 TCAM_END_REFS   = [0x1de358, 0x1de3b0, 0x1de4c4, 0x1de5dc]
+TCAM_POOL_PTR   = 0x1d8170
 ARENA_START_REF = 0x1ddfec
+TRAILER_REF     = 0x1df78c
 
 
 def _encode_thumb2_branch(pc: int, target: int, link: bool) -> bytes:
@@ -71,6 +73,8 @@ def patch_firmware(in_path: str, out_path: str, extra_tcam, custom_code: bytes, 
     trailer = bytes(fw[0x91508:0x91610])
 
     assert struct.unpack_from('<I', fw, ARENA_START_REF - BASE)[0] == OLD_ARENA_START
+    assert struct.unpack_from('<I', fw, TRAILER_REF - BASE)[0] == OLD_ARENA_START
+    assert struct.unpack_from('<I', fw, TCAM_POOL_PTR - BASE)[0] == FREE_POOL_BASE
     for ref in TCAM_START_REFS:
         assert struct.unpack_from('<I', fw, ref - BASE)[0] == OLD_TCAM_START
     for ref in TCAM_END_REFS:
@@ -82,6 +86,7 @@ def patch_firmware(in_path: str, out_path: str, extra_tcam, custom_code: bytes, 
     fw.extend(b'\x00' * (new_len - len(fw)))
     fw[NEW_ARENA_START - BASE : NEW_ARENA_START - BASE + len(trailer)] = trailer
     struct.pack_into('<I', fw, ARENA_START_REF - BASE, NEW_ARENA_START)
+    struct.pack_into('<I', fw, TRAILER_REF - BASE, NEW_ARENA_START)
 
     fw[NEW_TCAM_TABLE - BASE : NEW_TCAM_TABLE - BASE + len(orig_descs)] = orig_descs
     tcam_count = OLD_TCAM_COUNT
@@ -97,6 +102,10 @@ def patch_firmware(in_path: str, out_path: str, extra_tcam, custom_code: bytes, 
         desc_off = (NEW_TCAM_TABLE - BASE) + slot * 12
         struct.pack_into('<3I', fw, desc_off, rom_addr, 4, pool_addr)
         tcam_count += 1
+
+    new_pool_ptr = FREE_POOL_BASE + len(extra_tcam) * 8
+    assert new_pool_ptr <= OLD_TCAM_START
+    struct.pack_into('<I', fw, TCAM_POOL_PTR - BASE, new_pool_ptr)
 
     new_tcam_end = NEW_TCAM_TABLE + tcam_count * 12
     for ref in TCAM_START_REFS:
