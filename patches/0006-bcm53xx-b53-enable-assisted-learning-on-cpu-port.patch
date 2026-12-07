@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Myles Liu <lyx981mike@gmail.com>
+Date: Sun, 6 Dec 2026 21:15:00 -0800
+Subject: [PATCH] bcm53xx: b53: enable assisted learning on the CPU port
+
+When a b53 DSA switch port (e.g. wan/lan1-lan4) is bridged with non-DSA
+interfaces such as Wi-Fi radios in a Dumb AP or router setup, frames
+transmitted from the CPU port carrying a Broadcom DSA tag do not trigger
+hardware source-MAC learning on the CPU port.
+
+Without ds->assisted_learning_on_cpu_port = true, Linux DSA ignores
+SWITCHDEV_FDB_ADD_TO_DEVICE notifications for foreign bridge ports. If a
+client previously connected to another AP on the LAN was learned by the
+BCM53012 ARL table on the uplink switch port, roaming that client onto the
+R8000's Wi-Fi leaves the stale ARL entry pointing at the uplink port, so
+the hardware switch source-port-prunes (blackholes) all unicast return
+traffic to the client (DHCPOFFER, ARP replies, TCP) for up to 300 seconds.
+
+Setting ds->assisted_learning_on_cpu_port = true instructs DSA to install
+foreign bridge port FDB entries on the CPU port via b53_fdb_add() (and
+release them via b53_fdb_del() when the client moves back off Wi-Fi),
+eliminating the roaming blackhole.
+---
+ ...et-dsa-b53-enable-assisted-learning-on-cpu-port.patch | 26 +++++++++++++++++
+ 1 file changed, 26 insertions(+)
+ create mode 100644 target/linux/bcm53xx/patches-6.18/770-net-dsa-b53-enable-assisted-learning-on-cpu-port.patch
+
+diff --git a/target/linux/bcm53xx/patches-6.18/770-net-dsa-b53-enable-assisted-learning-on-cpu-port.patch b/target/linux/bcm53xx/patches-6.18/770-net-dsa-b53-enable-assisted-learning-on-cpu-port.patch
+new file mode 100644
+index 0000000000..1111111111
+--- /dev/null
++++ b/target/linux/bcm53xx/patches-6.18/770-net-dsa-b53-enable-assisted-learning-on-cpu-port.patch
+@@ -0,0 +1,26 @@
++From: Myles Liu <lyx981mike@gmail.com>
++Subject: [PATCH] net: dsa: b53: enable assisted learning on CPU port
++
++Broadcom DSA-tagged egress frames sent from the CPU port do not trigger
++hardware source-MAC learning in the switch ARL table. Enable
++assisted_learning_on_cpu_port so DSA installs software/foreign bridge port
++(e.g. Wi-Fi client) FDB entries onto the CPU port via b53_fdb_add() and
++overwrites stale uplink-port ARL entries immediately when clients roam onto
++local Wi-Fi.
++
++Signed-off-by: Myles Liu <lyx981mike@gmail.com>
++---
++--- a/drivers/net/dsa/b53/b53_common.c
+++++ b/drivers/net/dsa/b53/b53_common.c
++@@ -3803,6 +3803,11 @@ struct b53_device *b53_switch_alloc(stru
++ 	 * devices. (not hardware supported)
++ 	 */
++ 	ds->vlan_filtering_is_global = true;
+++	/* Broadcom-tagged TX frames from the CPU port do not trigger hardware
+++	 * SA learning, so let DSA install foreign bridge port (Wi-Fi) FDB
+++	 * entries on the CPU port via b53_fdb_add().
+++	 */
+++	ds->assisted_learning_on_cpu_port = true;
++ 
++ 	mutex_init(&dev->reg_mutex);
++ 	mutex_init(&dev->stats_mutex);
