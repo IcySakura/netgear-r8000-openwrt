@@ -31,5 +31,5 @@ The R8000's BCM4709A0 has **no hardware FPU** (`arm_cortex-a9` softfloat). Build
 
 ## Controller Wi-Fi notes
 
-- Use **WPA2-PSK (AES/CCMP)** with optional **PMF (802.11w)** and **802.11r Fast Roaming** — avoid WPA3-SAE (unsupported by BCM43602 firmware; see [docs/known-issues.md](known-issues.md)).
+- **WPA2-PSK, WPA2/WPA3-SAE Transition, WPA3-SAE, PMF (802.11w), and 802.11r Fast Roaming (`FT-PSK` & `FT-SAE`)** are all supported via the patched BCM43602 firmware (`patches/0005`, `patches/0007`, `tools/bcm43602-sae-patch`).
 - Keep the two 5 GHz radios within their hardware filter bands (**Low: ch 36–48**, **High: ch 149–165**).

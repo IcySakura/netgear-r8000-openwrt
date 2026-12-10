@@ -14,10 +14,10 @@ Adds the R8000's BCM43602 board-ID entries (`devid`/`sromrev`/`boardrev`/`boardf
 
 BCM43602 firmware `7.35.177.56` does not answer `brcmfmac`'s `interface_create` version query. `patches/0002` lets `brcmf_cfg80211_request_ap_if()` fall through to its existing legacy `bsscfg:ssid` MBSS path so multiple AP SSIDs work.
 
-## WPA3-SAE, OWE, DFS, and 802.11w (PMF)
+## WPA3-SAE, 802.11r (FT), OWE, DFS, and 802.11w (PMF)
 
-- **WPA3-SAE, OWE, and DFS:** Unsupported by the 2015 `7.35.177.56` FullMAC firmware (`WIPHY_FLAG_HAVE_AP_SME` with neither `BRCMF_FEAT_SAE` nor `BRCMF_FEAT_SAE_EXT`). Use **WPA2-PSK (CCMP/AES)**.
-- **802.11w (PMF) & 802.11k/v/r:** **Supported** by the `7.35.177.56` AP firmware (`-mfp-` built in). WPA2-PSK with PMF Optional (`ieee80211w=1`) is tested and works cleanly.
+- **WPA3-SAE (H2E), 802.11r (`FT-PSK` & `FT-SAE`), 802.11w (PMF), 802.11k/v, and hardware DFS:** **Supported** via the build-time Cortex-R4 firmware patch (`tools/bcm43602-sae-patch`) and `patches/0005` + `patches/0007` with 100% hardware AES-CCMP/BIP offload. See [docs/bcm43602-modernization.md](bcm43602-modernization.md).
+- **OWE (Enhanced Open):** Unsupported by the `7.35.177.56` FullMAC firmware.
 
 ## SQM
 

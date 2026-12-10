@@ -2,7 +2,7 @@
 
 > This repository is **AI-assisted** and has undergone only **limited human review**. Inspect changes and test carefully before flashing.
 
-OpenWrt build recipe (kernel 6.18) for the **Netgear R8000** with Broadcom Northstar Hardware Flow Accelerator support, BCM43602 Wi-Fi modernization + WPA3-SAE, IRQ balancing, modernized LuCI (Footstrap + Dashboard), one-click GitHub OTA updates, and all OpenWrt-side dependencies for [antoniocosta/unifi-openwrt](https://github.com/antoniocosta/unifi-openwrt).
+OpenWrt build recipe (kernel 6.18) for the **Netgear R8000** with Broadcom Northstar Hardware Flow Accelerator support, BCM43602 Wi-Fi modernization + WPA3-SAE + 802.11r Fast Roaming, IRQ balancing, modernized LuCI (Footstrap + Dashboard), one-click GitHub OTA updates, and all OpenWrt-side dependencies for [antoniocosta/unifi-openwrt](https://github.com/antoniocosta/unifi-openwrt).
 
 > [!WARNING]
 > For **Netgear R8000 only** — not the R8000P, R7000, R7000P, R7900, R8500, R8300, or R7800. Back up your configuration and MTD partitions before flashing, and keep [Recovery](#recovery) handy.
@@ -13,7 +13,7 @@ OpenWrt build recipe (kernel 6.18) for the **Netgear R8000** with Broadcom North
 |---|---|
 | Builds (compiles, patches apply, packages resolve) | Tested |
 | 5 GHz NVRAM fix (`patches/0001`) & multi-SSID fallback (`patches/0002`) | Tested |
-| BCM43602 offloads, hardware DFS, live survey & WPA3-SAE (`patches/0005`, `tools/bcm43602-sae-patch`) | Tested (WPA3-SAE H2E + 802.11w PMF verified live over-the-air) |
+| BCM43602 offloads, hardware DFS, live survey, WPA3-SAE & 802.11r FT (`patches/0005`, `patches/0007`, `tools/bcm43602-sae-patch`) | Tested (WPA3-SAE H2E, 802.11w PMF, and bidirectional 802.11r FT roaming verified live over-the-air) |
 | One-click OTA firmware updater (`r8000-ota`, `luci-app-r8000-ota`) | Included (LuCI *System > Firmware Update* + Dashboard update notice + CLI) |
 | Kernel 6.18 3rd Wi-Fi radio PCIe BAR fix (`patches/0004`) | Tested |
 | Broadcom Northstar Hardware Flow Accelerator (`patches/0003`) | Tested (~940 Mbit/s @ ~100% CPU idle, 742 Mbit/s @ MSS 300) |
@@ -25,7 +25,7 @@ OpenWrt build recipe (kernel 6.18) for the **Netgear R8000** with Broadcom North
 
 - **5 GHz radio fix (`patches/0001`):** Adds the R8000's BCM43602 board-ID entries to `nvram-bcm53xx.init`.
 - **Multi-SSID / guest-network fix (`patches/0002`):** Enables `brcmfmac`'s legacy MBSS fallback for BCM43602 firmware `7.35.177.56`.
-- **BCM43602 Cortex-R4 modernization (`patches/0005`, `tools/bcm43602-sae-patch`):** Enables hardware Airtime Fairness (`taf`), 802.11e QBSS Load IE (`bssload`), 2.4 GHz explicit HT beamforming + 256-QAM (`txbf_ht_enable`, `vht_features`), live non-disruptive airtime/noise survey (`chanim_stats` v2 → `dump_survey`), hardware-offloaded DFS (`wlc_dfs` + `phy_radar`), and a source-built Cortex-R4 TCAM firmware patch for WPA3-SAE + H2E + 802.11w PMF with hardware AES-CCMP/BIP offload. See [docs/bcm43602-modernization.md](docs/bcm43602-modernization.md).
+- **BCM43602 Cortex-R4 modernization (`patches/0005`, `patches/0007`, `tools/bcm43602-sae-patch`):** Enables hardware Airtime Fairness (`taf`), 802.11e QBSS Load IE (`bssload`), 2.4 GHz explicit HT beamforming + 256-QAM (`txbf_ht_enable`, `vht_features`), live non-disruptive airtime/noise survey (`chanim_stats` v2 → `dump_survey`), hardware-offloaded DFS (`wlc_dfs` + `phy_radar`), and a source-built Cortex-R4 TCAM firmware patch plus `brcmfmac`/`hostapd` wiring for WPA3-SAE + H2E + 802.11w PMF and 802.11r Fast BSS Transition (`FT-PSK` & `FT-SAE`) with 100% hardware AES-CCMP/BIP offload. See [docs/bcm43602-modernization.md](docs/bcm43602-modernization.md).
 - **Hardware Flow Accelerator (`patches/0003`):** Enables switch port 5 as the Northstar Flow Accelerator trap port alongside 2 Gbps IMP0 port 8 (`eth2`). See [docs/ctf-fa.md](docs/ctf-fa.md).
 - **Switch CPU-port assisted FDB learning (`patches/0006`):** Sets `assisted_learning_on_cpu_port` in `b53` so Wi-Fi clients roaming from another AP immediately overwrite stale switch ARL entries instead of suffering unicast blackholing until ARL ageing.
 - **3rd Wi-Fi radio PCIe BAR fix (`patches/0004`):** Fixes kernel 6.18 `pbus_size_mem()` window sizing for the PLX switch so all three BCM43602 radios initialize.

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-BCM43602A1 (7.35.177.56) Cortex-R4 WPA3-SAE Firmware Patcher.
-Relocates the 202-entry TCAM descriptor table into a heap-protected 8 KB
-extension (0x211610..0x213508), injects our compiled Thumb-2 C patch at
+BCM43602A1 (7.35.177.56) Cortex-R4 WPA3-SAE + 802.11r (FT) Firmware Patcher.
+Relocates the 202-entry TCAM descriptor table into a heap-protected 12 KB
+extension (0x211610..0x214508), injects our compiled Thumb-2 C patch at
 0x212300, and wires:
-  - TCAM slot 202 @ ROM 0x034464 -> sae_authresp_trampoline
-  - RAM 0x1ed4ec -> sae_mfp_doiovar | 1 (mfp/bip/sae_tx/sae_rsnie)
+  - TCAM slot 202 @ ROM 0x034464 -> sae_authresp_trampoline (SAE + FT Auth RX)
+  - RAM 0x1ed4ec -> sae_mfp_doiovar | 1 (mfp/bip/sae_tx/sae_rsnie/ft_assocresp)
   - RAM 0x1ed4f0 -> sae_mfp_iovars
   - RAM 0x19ac9c -> b.w sae_build_rsn_ie_trampoline
   - RAM 0x19b024 -> b.w sae_parse_akm_trampoline
   - RAM 0x19b05a -> bl  sae_wpa_akm2auth_hook
+  - RAM 0x1a0f8e -> bl  ft_sendctl_trampoline (stash FT AssocResp/ReassocResp)
 """
 import struct
 import subprocess
@@ -17,7 +18,7 @@ import sys
 
 BASE = 0x180000
 OLD_ARENA_START = 0x211508
-NEW_ARENA_START = 0x213508
+NEW_ARENA_START = 0x214508
 NEW_TCAM_TABLE  = 0x211700
 CUSTOM_CODE_ORG = 0x212300
 
@@ -127,6 +128,7 @@ if __name__ == '__main__':
     in_fw, elf_path, bin_path, nm_bin, out_fw = sys.argv[1:6]
     syms = load_symbols(nm_bin, elf_path)
     code = open(bin_path, 'rb').read()
+    assert syms['_bss_end'] <= NEW_ARENA_START, f"BSS end {syms['_bss_end']:#x} exceeds {NEW_ARENA_START:#x}"
 
     extra_tcam = [
         (0x034464, syms['sae_authresp_trampoline']),
@@ -137,5 +139,6 @@ if __name__ == '__main__':
         (0x19ac9c, encode_thumb2_bw(0x19ac9c, syms['sae_build_rsn_ie_trampoline'])),
         (0x19b024, encode_thumb2_bw(0x19b024, syms['sae_parse_akm_trampoline'])),
         (0x19b05a, encode_thumb2_bl(0x19b05a, syms['sae_wpa_akm2auth_hook'])),
+        (0x1a0f8e, encode_thumb2_bl(0x1a0f8e, syms['ft_sendctl_trampoline'])),
     ]
     patch_firmware(in_fw, out_fw, extra_tcam, code, ram_patches)

@@ -13,6 +13,7 @@ SECTIONS
     .bss : ALIGN(4) {
         *(.bss*)
         *(COMMON)
+        _bss_end = .;
     }
     /DISCARD/ : {
         *(.ARM.exidx*)

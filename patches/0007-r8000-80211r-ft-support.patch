@@ -1,0 +1,535 @@
+From 4791991842966f63bc8ddd8d339b03e42849293e Mon Sep 17 00:00:00 2001
+From: Netgear R8000 OpenWrt <openwrt@r8000.local>
+Date: Sun, 6 Dec 2026 23:17:20 -0800
+Subject: [PATCH] r8000: add 802.11r FT AP support for brcmfmac and hostapd
+
+---
+ .../brcm/881-brcmfmac-r8000-80211r-ft.patch   | 303 ++++++++++++++++++
+ .../928-hostapd-nl80211-fullmac-ft-ap.patch   | 204 ++++++++++++
+ 2 files changed, 507 insertions(+)
+ create mode 100644 package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch
+ create mode 100644 package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
+
+diff --git a/package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch b/package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch
+new file mode 100644
+index 0000000..dac2601
+--- /dev/null
++++ b/package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch
+@@ -0,0 +1,304 @@
++From: Netgear R8000 OpenWrt Maintainers <openwrt@r8000.local>
++Subject: [PATCH] brcmfmac: support 802.11r FT-PSK and FT-SAE AP offload with patched BCM43602 firmware
++
++Wire brcmfmac to the BCM43602A1 Cortex-R4 802.11r FT firmware hooks:
++- Accept RSN AKM 4 (FT-PSK) and AKM 9 (FT-SAE) in brcmf_configure_wpaie()
++  and store RSN IE + Mobility Domain IE (EID 54) + optional RSNXE in
++  "sae_rsnie" for Beacon & Probe Response emission (both on start_ap and
++  live change_beacon reloads).
++- Forward incoming WLAN_AUTH_FT (auth_alg == 2) frames from WLC_E_AUTH_IND
++  to hostapd via cfg80211_rx_mgmt(), and transmit hostapd's FT Auth
++  responses via "sae_tx".
++- Route hostapd's (Re)Association Response frames from mgmt_tx() to the
++  "ft_assocresp" bsscfg iovar so firmware appends hostapd's RSNIE/MDIE/FTIE
++  before over-the-air transmission.
++- Probe "ft_assocresp" at attach time and expose read-only module parameter
++  ft_ap_ready so userspace can verify firmware + driver 802.11r readiness.
++
++---
++--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++@@ -253,6 +253,7 @@
++ 	u32 mgmt_tx_id;
++ 	u16 mgmt_rx_reg;
++ 	bool mbss;
+++	bool ft_enabled;
++ 	int is_11d;
++ 	s32 cqm_rssi_low;
++ 	s32 cqm_rssi_high;
++--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++@@ -57,9 +57,16 @@
++ #define RSN_AKM_NONE			0	/* None (IBSS) */
++ #define RSN_AKM_UNSPECIFIED		1	/* Over 802.1x */
++ #define RSN_AKM_PSK			2	/* Pre-shared Key */
+++#define RSN_AKM_FT_1X			3	/* FT over 802.1X */
+++#define RSN_AKM_FT_PSK			4	/* FT using PSK */
++ #define RSN_AKM_SHA256_1X		5	/* SHA256, 802.1X */
++ #define RSN_AKM_SHA256_PSK		6	/* SHA256, Pre-shared Key */
++ #define RSN_AKM_SAE			8	/* SAE */
+++#define RSN_AKM_FT_SAE			9	/* FT using SAE */
+++
+++static bool brcmf_ft_ap_ready;
+++module_param_named(ft_ap_ready, brcmf_ft_ap_ready, bool, 0444);
+++MODULE_PARM_DESC(ft_ap_ready, "Firmware 802.11r FT AP external assocresp patch detected");
++ #define RSN_CAP_LEN			2	/* Length of RSN capabilities */
++ #define RSN_CAP_PTK_REPLAY_CNTR_MASK	(BIT(2) | BIT(3))
++ #define RSN_CAP_MFPR_MASK		BIT(6)
++@@ -4601,6 +4608,7 @@
++ 	u16 rsn_cap;
++ 	u32 wme_bss_disable;
++ 	u32 mfp;
+++	bool custom_rsnie = false;
++ 
++ 	brcmf_dbg(TRACE, "Enter\n");
++ 	if (wpa_ie == NULL)
++@@ -4715,6 +4723,11 @@
++ 			is_rsn_ie ? (wpa_auth |= WPA2_AUTH_PSK) :
++ 				    (wpa_auth |= WPA_AUTH_PSK);
++ 			break;
+++		case RSN_AKM_FT_PSK:
+++			brcmf_dbg(TRACE, "RSN_AKM_FT_PSK\n");
+++			wpa_auth |= WPA2_AUTH_PSK;
+++			custom_rsnie = true;
+++			break;
++ 		case RSN_AKM_SHA256_PSK:
++ 			brcmf_dbg(TRACE, "RSN_AKM_MFP_PSK\n");
++ 			wpa_auth |= WPA2_AUTH_PSK_SHA256;
++@@ -4726,6 +4739,12 @@
++ 		case RSN_AKM_SAE:
++ 			brcmf_dbg(TRACE, "RSN_AKM_SAE\n");
++ 			wpa_auth |= WPA3_AUTH_SAE_PSK;
+++			custom_rsnie = true;
+++			break;
+++		case RSN_AKM_FT_SAE:
+++			brcmf_dbg(TRACE, "RSN_AKM_FT_SAE\n");
+++			wpa_auth |= WPA3_AUTH_SAE_PSK;
+++			custom_rsnie = true;
++ 			break;
++ 		default:
++ 			bphy_err(drvr, "Invalid key mgmt info\n");
++@@ -4747,6 +4766,11 @@
++ 				 * combination with WPA2_AUTH_PSK_SHA256,
++ 				 * WPA2_AUTH_1X_SHA256, or WPA3_AUTH_SAE_PSK.
++ 				 */
+++				if (custom_rsnie && (wpa_auth & WPA2_AUTH_PSK) &&
+++				    !(wpa_auth & (WPA2_AUTH_PSK_SHA256 |
+++						  WPA2_AUTH_1X_SHA256 |
+++						  WPA3_AUTH_SAE_PSK)))
+++					wpa_auth |= WPA2_AUTH_PSK_SHA256;
++ 				if (!(wpa_auth & (WPA2_AUTH_PSK_SHA256 |
++ 						  WPA2_AUTH_1X_SHA256 |
++ 						  WPA3_AUTH_SAE_PSK))) {
++@@ -4815,16 +4839,18 @@
++ 			goto exit;
++ 		}
++ 	}
++-	/* If SAE AKM is configured and firmware supports custom sae_rsnie,
++-	 * remap WPA3_AUTH_SAE_PSK to WPA2_AUTH_PSK | WPA2_AUTH_PSK_SHA256
++-	 * so legacy 7.35 firmware accepts wpa_auth while our SAE hook handles
++-	 * RSN IE emission, AKM-8 association, and SAE Auth frame relay.
+++	/* If SAE or FT AKM is configured and firmware supports custom sae_rsnie,
+++	 * store the raw RSN IE for Beacon/ProbeResp emission and remap
+++	 * WPA3_AUTH_SAE_PSK to WPA2_AUTH_PSK | WPA2_AUTH_PSK_SHA256 so legacy
+++	 * 7.35 firmware accepts wpa_auth.
++ 	 */
++-	if (wpa_auth & WPA3_AUTH_SAE_PSK) {
+++	if (custom_rsnie) {
++ 		if (!brcmf_fil_bsscfg_data_set(ifp, "sae_rsnie", (void *)wpa_ie,
++ 					       len)) {
++-			wpa_auth &= ~WPA3_AUTH_SAE_PSK;
++-			wpa_auth |= WPA2_AUTH_PSK | WPA2_AUTH_PSK_SHA256;
+++			if (wpa_auth & WPA3_AUTH_SAE_PSK) {
+++				wpa_auth &= ~WPA3_AUTH_SAE_PSK;
+++				wpa_auth |= WPA2_AUTH_PSK | WPA2_AUTH_PSK_SHA256;
+++			}
++ 		}
++ 	} else {
++ 		u8 zero = 0;
++@@ -5134,6 +5160,61 @@
++ 	return err;
++ }
++ 
+++static void
+++brcmf_update_custom_rsnie(struct brcmf_if *ifp,
+++			  const struct cfg80211_beacon_data *beacon)
+++{
+++	const struct brcmf_tlv *rsn_ie, *md_ie, *rsnx_ie;
+++	u8 cur_ie[128] = {};
+++	size_t rsn_len, md_len = 0, rsnx_len = 0, total, pos = 0;
+++	bool was_ft = ifp->vif->ft_enabled;
+++
+++	if (!beacon || !beacon->tail || !beacon->tail_len)
+++		return;
+++
+++	rsn_ie = brcmf_parse_tlvs((u8 *)beacon->tail, beacon->tail_len,
+++				  WLAN_EID_RSN);
+++	if (!rsn_ie)
+++		return;
+++
+++	rsn_len = rsn_ie->len + TLV_HDR_LEN;
+++	total = rsn_len;
+++	md_ie = brcmf_parse_tlvs((u8 *)beacon->tail, beacon->tail_len,
+++				 WLAN_EID_MOBILITY_DOMAIN);
+++	rsnx_ie = brcmf_parse_tlvs((u8 *)beacon->tail, beacon->tail_len,
+++				   WLAN_EID_RSNX);
+++	if (md_ie) {
+++		md_len = md_ie->len + TLV_HDR_LEN;
+++		total += md_len;
+++	}
+++	if (rsnx_ie) {
+++		rsnx_len = rsnx_ie->len + TLV_HDR_LEN;
+++		total += rsnx_len;
+++	}
+++
+++	ifp->vif->ft_enabled = false;
+++	if ((md_ie || rsnx_ie) && total <= sizeof(cur_ie) &&
+++	    !brcmf_fil_bsscfg_data_get(ifp, "sae_rsnie", cur_ie, sizeof(cur_ie)) &&
+++	    (cur_ie[0] == WLAN_EID_RSN || md_ie)) {
+++		memcpy(cur_ie + pos, rsn_ie, rsn_len);
+++		pos += rsn_len;
+++		if (md_ie) {
+++			memcpy(cur_ie + pos, md_ie, md_len);
+++			pos += md_len;
+++		}
+++		if (rsnx_ie) {
+++			memcpy(cur_ie + pos, rsnx_ie, rsnx_len);
+++			pos += rsnx_len;
+++		}
+++		if (!brcmf_fil_bsscfg_data_set(ifp, "sae_rsnie", cur_ie, pos) &&
+++		    md_ie && brcmf_ft_ap_ready)
+++			ifp->vif->ft_enabled = true;
+++	} else if (was_ft && !md_ie && !rsnx_ie) {
+++		u8 zero = 0;
+++		(void)brcmf_fil_bsscfg_data_set(ifp, "sae_rsnie", &zero, 1);
+++	}
+++}
+++
++ static s32
++ brcmf_parse_configure_security(struct brcmf_if *ifp,
++ 			       struct cfg80211_ap_settings *settings,
++@@ -5143,6 +5224,8 @@
++ 	const struct brcmf_vs_tlv *wpa_ie;
++ 	s32 err = 0;
++ 
+++	ifp->vif->ft_enabled = false;
+++
++ 	/* find the RSN_IE */
++ 	rsn_ie = brcmf_parse_tlvs((u8 *)settings->beacon.tail,
++ 				  settings->beacon.tail_len, WLAN_EID_RSN);
++@@ -5168,30 +5251,7 @@
++ 			if (err < 0)
++ 				return err;
++ 
++-			/* If SAE H2E RSNXE (EID 244) is present alongside SAE RSN IE,
++-			 * append it so beacons & probe responses advertise H2E support.
++-			 */
++-			{
++-				const struct brcmf_tlv *rsnx_ie;
++-				u8 cur_ie[80] = {};
++-				size_t rsn_len = rsn_ie->len + TLV_HDR_LEN;
++-
++-				rsnx_ie = brcmf_parse_tlvs((u8 *)settings->beacon.tail,
++-							   settings->beacon.tail_len,
++-							   WLAN_EID_RSNX);
++-				if (rsnx_ie &&
++-				    rsn_len + rsnx_ie->len + TLV_HDR_LEN <= sizeof(cur_ie) &&
++-				    !brcmf_fil_bsscfg_data_get(ifp, "sae_rsnie",
++-							       cur_ie, sizeof(cur_ie)) &&
++-				    cur_ie[0] == WLAN_EID_RSN) {
++-					memcpy(cur_ie, rsn_ie, rsn_len);
++-					memcpy(cur_ie + rsn_len, rsnx_ie,
++-					       rsnx_ie->len + TLV_HDR_LEN);
++-					(void)brcmf_fil_bsscfg_data_set(
++-						ifp, "sae_rsnie", cur_ie,
++-						rsn_len + rsnx_ie->len + TLV_HDR_LEN);
++-				}
++-			}
+++			brcmf_update_custom_rsnie(ifp, &settings->beacon);
++ 		}
++ 	} else {
++ 		u8 zero = 0;
++@@ -5472,6 +5532,8 @@
++ 
++ 	brcmf_dbg(TRACE, "Enter\n");
++ 
+++	ifp->vif->ft_enabled = false;
+++
++ 	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_AP) {
++ 		/* Due to most likely deauths outstanding we sleep */
++ 		/* first to make sure they get processed by fw. */
++@@ -5541,6 +5603,7 @@
++ 
++ 	brcmf_dbg(TRACE, "Enter\n");
++ 
+++	brcmf_update_custom_rsnie(ifp, &info->beacon);
++ 	return brcmf_config_ap_mgmt_ie(ifp->vif, &info->beacon);
++ }
++ 
++@@ -5678,13 +5741,42 @@
++ 					GFP_KERNEL);
++ 	} else if (ieee80211_is_auth(mgmt->frame_control) &&
++ 		   len >= DOT11_MGMT_HDR_LEN + 6 &&
++-		   le16_to_cpu(mgmt->u.auth.auth_alg) == WLAN_AUTH_SAE) {
+++		   (le16_to_cpu(mgmt->u.auth.auth_alg) == WLAN_AUTH_SAE ||
+++		    le16_to_cpu(mgmt->u.auth.auth_alg) == WLAN_AUTH_FT)) {
++ 		err = brcmf_fil_bsscfg_data_set(vif->ifp, "sae_tx",
++ 						(void *)buf, len);
++ 		if (err)
++ 			bphy_err(drvr, "sae_tx failed (%d)\n", err);
++ 		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, err == 0,
++ 					GFP_KERNEL);
+++	} else if ((ieee80211_is_assoc_resp(mgmt->frame_control) ||
+++		    ieee80211_is_reassoc_resp(mgmt->frame_control)) &&
+++		   len >= DOT11_MGMT_HDR_LEN + 6) {
+++		if (vif->ft_enabled) {
+++			size_t resp_ie_len = len - (DOT11_MGMT_HDR_LEN + 6);
+++			u8 *payload = kmalloc(ETH_ALEN + 2 + resp_ie_len,
+++					      GFP_KERNEL);
+++			if (!payload) {
+++				err = -ENOMEM;
+++				goto exit;
+++			}
+++			memcpy(payload, mgmt->da, ETH_ALEN);
+++			memcpy(payload + ETH_ALEN,
+++			       &mgmt->u.assoc_resp.status_code, 2);
+++			if (resp_ie_len)
+++				memcpy(payload + ETH_ALEN + 2,
+++				       mgmt->u.assoc_resp.variable,
+++				       resp_ie_len);
+++			err = brcmf_fil_bsscfg_data_set(vif->ifp, "ft_assocresp",
+++							payload,
+++							ETH_ALEN + 2 + resp_ie_len);
+++			kfree(payload);
+++			if (err)
+++				bphy_err(drvr, "ft_assocresp failed (%d)\n", err);
+++		}
+++		if (!params->dont_wait_for_ack)
+++			cfg80211_mgmt_tx_status(wdev, *cookie, buf, len,
+++						err == 0, GFP_KERNEL);
++ 	} else if (ieee80211_is_action(mgmt->frame_control)) {
++ 		if (len > BRCMF_FIL_ACTION_FRAME_SIZE + DOT11_MGMT_HDR_LEN) {
++ 			bphy_err(drvr, "invalid action frame length\n");
++@@ -6884,7 +6976,8 @@
++ 	struct brcmu_chan ch;
++ 	int freq = 0;
++ 
++-	if (e->auth_type != WLAN_AUTH_SAE || e->datalen < DOT11_MGMT_HDR_LEN + 6)
+++	if ((e->auth_type != WLAN_AUTH_SAE && e->auth_type != WLAN_AUTH_FT) ||
+++	    e->datalen < DOT11_MGMT_HDR_LEN + 6)
++ 		return 0;
++ 
++ 	if (wdev->links[0].ap.chandef.chan) {
++@@ -7862,6 +7955,11 @@
++ 			wiphy->features |= NL80211_FEATURE_SAE;
++ 			brcmf_info("Firmware SAE external auth patch detected\n");
++ 		}
+++		if (!brcmf_fil_bsscfg_data_get(ifp, "ft_assocresp", probe,
+++					       sizeof(probe))) {
+++			brcmf_ft_ap_ready = true;
+++			brcmf_info("Firmware 802.11r FT external assocresp patch detected\n");
+++		}
++ 	}
++ 	wiphy->mgmt_stypes = brcmf_txrx_stypes;
++ 	wiphy->max_remain_on_channel_duration = 5000;
+diff --git a/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch b/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
+new file mode 100644
+index 0000000..ef32995
+--- /dev/null
++++ b/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
+@@ -0,0 +1,204 @@
++From: Netgear R8000 OpenWrt Maintainers <openwrt@r8000.local>
++Subject: [PATCH] hostapd: support 802.11r FT AP on device_ap_sme nl80211 drivers
++
++Enable 802.11r Fast BSS Transition on FullMAC AP SME nl80211 drivers
++(such as patched brcmfmac):
++- Implement wpa_driver_nl80211_sta_assoc() for device_ap_sme drivers by
++  sending the (Re)Association Response status + FT IEs through
++  NL80211_CMD_FRAME (send_mlme) with zero nl80211 kernel ABI changes.
++- Include WPA_KEY_MGMT_FT_SAE in EXTERNAL_AUTH_SUPPORT AP settings flags.
++- In hostapd_notif_assoc(), detect FT reassociation when sta->auth_alg ==
++  WLAN_AUTH_FT and an FTIE is present (clearing stale WLAN_AUTH_FT if the
++  STA fell back to Open Auth initial association), and install the PTK and
++  authorize the STA before releasing ReassocResp so hardware can decrypt
++  the STA's first data frame without a race.
++- Defer PTK installation in wpa_ft_process_auth() until WPA_ASSOC_FT when
++  ap_mlme is not set, avoiding premature set_key calls before firmware has
++  created the station entry during (Re)AssocReq.
++
++---
++--- a/src/drivers/driver_nl80211.c
+++++ b/src/drivers/driver_nl80211.c
++@@ -5193,6 +5193,48 @@
++ }
++ 
++ 
+++static int wpa_driver_nl80211_sta_assoc(void *priv, const u8 *own_addr,
+++					const u8 *addr, int reassoc,
+++					u16 status, const u8 *ie, size_t len)
+++{
+++	struct i802_bss *bss = priv;
+++	struct wpa_driver_nl80211_data *drv = bss->drv;
+++	struct ieee80211_mgmt *mgmt;
+++	size_t frame_len;
+++	int res;
+++
+++	if (!drv->device_ap_sme)
+++		return 0;
+++
+++	frame_len = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable) + len;
+++	mgmt = os_zalloc(frame_len);
+++	if (!mgmt)
+++		return -1;
+++
+++	mgmt->frame_control = reassoc ?
+++		IEEE80211_FC(WLAN_FC_TYPE_MGMT, WLAN_FC_STYPE_REASSOC_RESP) :
+++		IEEE80211_FC(WLAN_FC_TYPE_MGMT, WLAN_FC_STYPE_ASSOC_RESP);
+++	os_memcpy(mgmt->da, addr, ETH_ALEN);
+++	os_memcpy(mgmt->sa, own_addr, ETH_ALEN);
+++	os_memcpy(mgmt->bssid, own_addr, ETH_ALEN);
+++	mgmt->u.assoc_resp.status_code = host_to_le16(status);
+++	if (ie && len)
+++		os_memcpy(mgmt->u.assoc_resp.variable, ie, len);
+++
+++	wpa_printf(MSG_DEBUG,
+++		   "nl80211: sta_assoc " MACSTR " reassoc=%d status=%u ie_len=%u",
+++		   MAC2STR(addr), reassoc, status, (unsigned int) len);
+++	res = wpa_driver_nl80211_send_mlme(bss, (const u8 *) mgmt, frame_len,
+++					   1, 0, 0, 0, 0, NULL, 0, 0,
+++					   NL80211_DRV_LINK_ID_NA);
+++	if (res < 0)
+++		wpa_printf(MSG_ERROR,
+++			   "nl80211: sta_assoc send_mlme failed (%d)", res);
+++	os_free(mgmt);
+++	return res;
+++}
+++
+++
++ static int nl80211_put_basic_rates(struct nl_msg *msg, const int *basic_rates)
++ {
++ 	u8 rates[NL80211_MAX_SUPP_RATES];
++@@ -6051,6 +6093,7 @@
++ 		u32 flags = 0;
++ 
++ 		if (params->key_mgmt_suites & (WPA_KEY_MGMT_SAE |
+++					       WPA_KEY_MGMT_FT_SAE |
++ 					       WPA_KEY_MGMT_SAE_EXT_KEY)) {
++ 			/* Add the previously used flag attribute to support
++ 			 * older kernel versions and the newer flag bit for
++@@ -17198,6 +17241,7 @@
++ 	.send_mlme = driver_nl80211_send_mlme,
++ 	.get_hw_feature_data = nl80211_get_hw_feature_data,
++ 	.sta_add = wpa_driver_nl80211_sta_add,
+++	.sta_assoc = wpa_driver_nl80211_sta_assoc,
++ 	.sta_remove = driver_nl80211_sta_remove,
++ 	.tx_control_port = nl80211_tx_control_port,
++ 	.hapd_send_eapol = wpa_driver_nl80211_hapd_send_eapol,
++--- a/src/ap/drv_callbacks.c
+++++ b/src/ap/drv_callbacks.c
++@@ -346,6 +346,7 @@
++ 	struct hostapd_iface *iface = hapd->iface;
++ #endif /* CONFIG_OWE */
++ 	bool updated = false;
+++	bool ft_assoc_done = false;
++ 	bool driver_acl;
++ 	struct hostapd_ubus_request req = {
++ 		.type = HOSTAPD_UBUS_ASSOC_REQ,
++@@ -440,6 +441,22 @@
++ 		}
++ 	}
++ 
+++#ifdef CONFIG_IEEE80211R_AP
+++	/*
+++	 * nl80211 NEW_STATION events do not carry a reassoc flag for
+++	 * device_ap_sme drivers. A STA that completed WLAN_AUTH_FT and sends
+++	 * an FTIE in (Re)AssocReq is performing an FT reassociation; if it
+++	 * fell back to Open Auth initial association (no FTIE), clear the
+++	 * stale auth_alg.
+++	 */
+++	if (sta->auth_alg == WLAN_AUTH_FT) {
+++		if (elems.ftie)
+++			reassoc = 1;
+++		else
+++			sta->auth_alg = WLAN_AUTH_OPEN;
+++	}
+++#endif /* CONFIG_IEEE80211R_AP */
+++
++ 	if (hapd->conf->wpa && check_sa_query_need(hapd, sta)) {
++ 		status = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
++ 		p = hostapd_eid_assoc_comeback_time(hapd, sta, p);
++@@ -839,7 +856,9 @@
++ 					!elems.rsnxe, reassoc, sta->vlan_id);
++ 	if (!p) {
++ 		wpa_printf(MSG_DEBUG, "FT: Failed to write AssocResp IEs");
++-		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+++		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+++		p = buf;
+++		goto fail;
++ 	}
++ #endif /* CONFIG_IEEE80211R_AP */
++ 
++@@ -987,24 +1006,40 @@
++ 		      sizeof(sta->rrm_enabled_capa));
++ 
++ #if defined(CONFIG_IEEE80211R_AP) || defined(CONFIG_FILS) || defined(CONFIG_OWE)
++-	hostapd_sta_assoc(hapd, addr, reassoc, status, buf, p - buf);
++-
++-	if (sta->auth_alg == WLAN_AUTH_FT ||
++-	    sta->auth_alg == WLAN_AUTH_FILS_SK ||
++-	    sta->auth_alg == WLAN_AUTH_FILS_SK_PFS ||
++-	    sta->auth_alg == WLAN_AUTH_FILS_PK)
+++	if (reassoc && sta->auth_alg == WLAN_AUTH_FT) {
+++		/* Install PTK and authorize STA before releasing ReassocResp
+++		 * so hardware can immediately decrypt the STA's first frame.
+++		 */
++ 		updated = ap_sta_set_authorized_flag(hapd, sta, 1);
+++		new_assoc = (sta->flags & WLAN_STA_ASSOC) == 0;
+++		sta->flags |= WLAN_STA_AUTH | WLAN_STA_ASSOC;
+++		sta->flags &= ~WLAN_STA_WNM_SLEEP_MODE;
+++		wpa_auth_sm_event(sta->wpa_sm, WPA_ASSOC_FT);
+++		hostapd_set_sta_flags(hapd, sta);
+++		hostapd_sta_assoc(hapd, addr, reassoc, status, buf, p - buf);
+++		ft_assoc_done = true;
+++	} else {
+++		hostapd_sta_assoc(hapd, addr, reassoc, status, buf, p - buf);
+++
+++		if (sta->auth_alg == WLAN_AUTH_FT ||
+++		    sta->auth_alg == WLAN_AUTH_FILS_SK ||
+++		    sta->auth_alg == WLAN_AUTH_FILS_SK_PFS ||
+++		    sta->auth_alg == WLAN_AUTH_FILS_PK)
+++			updated = ap_sta_set_authorized_flag(hapd, sta, 1);
+++	}
++ #else /* CONFIG_IEEE80211R_AP || CONFIG_FILS */
++ 	/* Keep compiler silent about unused variables */
++ 	if (status) {
++ 	}
++ #endif /* CONFIG_IEEE80211R_AP || CONFIG_FILS */
++ 
++-	new_assoc = (sta->flags & WLAN_STA_ASSOC) == 0;
++-	sta->flags |= WLAN_STA_AUTH | WLAN_STA_ASSOC;
++-	sta->flags &= ~WLAN_STA_WNM_SLEEP_MODE;
+++	if (!ft_assoc_done) {
+++		new_assoc = (sta->flags & WLAN_STA_ASSOC) == 0;
+++		sta->flags |= WLAN_STA_AUTH | WLAN_STA_ASSOC;
+++		sta->flags &= ~WLAN_STA_WNM_SLEEP_MODE;
++ 
++-	hostapd_set_sta_flags(hapd, sta);
+++		hostapd_set_sta_flags(hapd, sta);
+++	}
++ 
++ #ifdef CONFIG_IEEE80211BE
++ 	if (hostapd_process_assoc_ml_info(hapd, sta, req_ies, req_ies_len,
++@@ -1019,7 +1054,9 @@
++ 	if (updated)
++ 		ap_sta_set_authorized_event(hapd, sta, 1);
++ 
++-	if (reassoc && (sta->auth_alg == WLAN_AUTH_FT))
+++	if (ft_assoc_done) {
+++		/* WPA_ASSOC_FT already ran before hostapd_sta_assoc() */
+++	} else if (reassoc && (sta->auth_alg == WLAN_AUTH_FT))
++ 		wpa_auth_sm_event(sta->wpa_sm, WPA_ASSOC_FT);
++ #ifdef CONFIG_FILS
++ 	else if (sta->auth_alg == WLAN_AUTH_FILS_SK ||
++--- a/src/ap/wpa_auth_ft.c
+++++ b/src/ap/wpa_auth_ft.c
++@@ -3380,7 +3380,8 @@
++ 	sm->pairwise = pairwise;
++ 	sm->PTK_valid = true;
++ 	sm->tk_already_set = false;
++-	wpa_ft_install_ptk(sm, 0);
+++	if (sm->wpa_auth->conf.ap_mlme)
+++		wpa_ft_install_ptk(sm, 0);
++ 
++ 	if (wpa_ft_set_vlan(sm->wpa_auth, sm->addr, &vlan) < 0) {
++ 		wpa_printf(MSG_DEBUG, "FT: Failed to configure VLAN");
+-- 
+2.56.1
+
