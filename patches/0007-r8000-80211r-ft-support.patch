@@ -5,10 +5,10 @@ Subject: [PATCH] r8000: add 802.11r FT AP support for brcmfmac and hostapd
 
 ---
  .../brcm/881-brcmfmac-r8000-80211r-ft.patch   | 303 ++++++++++++++++++
- .../928-hostapd-nl80211-fullmac-ft-ap.patch   | 204 ++++++++++++
+ .../z00-hostapd-nl80211-fullmac-ft-ap.patch   | 204 ++++++++++++
  2 files changed, 507 insertions(+)
  create mode 100644 package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch
- create mode 100644 package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
+ create mode 100644 package/network/services/hostapd/patches/z00-hostapd-nl80211-fullmac-ft-ap.patch
 
 diff --git a/package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch b/package/kernel/mac80211/patches/brcm/881-brcmfmac-r8000-80211r-ft.patch
 new file mode 100644
@@ -320,11 +320,11 @@ index 0000000..dac2601
 + 	}
 + 	wiphy->mgmt_stypes = brcmf_txrx_stypes;
 + 	wiphy->max_remain_on_channel_duration = 5000;
-diff --git a/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch b/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
+diff --git a/package/network/services/hostapd/patches/z00-hostapd-nl80211-fullmac-ft-ap.patch b/package/network/services/hostapd/patches/z00-hostapd-nl80211-fullmac-ft-ap.patch
 new file mode 100644
 index 0000000..ef32995
 --- /dev/null
-+++ b/package/network/services/hostapd/patches/928-hostapd-nl80211-fullmac-ft-ap.patch
++++ b/package/network/services/hostapd/patches/z00-hostapd-nl80211-fullmac-ft-ap.patch
 @@ -0,0 +1,204 @@
 +From: Netgear R8000 OpenWrt Maintainers <openwrt@r8000.local>
 +Subject: [PATCH] hostapd: support 802.11r FT AP on device_ap_sme nl80211 drivers
@@ -347,7 +347,7 @@ index 0000000..ef32995
 +---
 +--- a/src/drivers/driver_nl80211.c
 ++++ b/src/drivers/driver_nl80211.c
-+@@ -5193,6 +5193,48 @@
++@@ -5264,6 +5264,48 @@
 + }
 + 
 + 
@@ -383,8 +383,8 @@ index 0000000..ef32995
 ++		   "nl80211: sta_assoc " MACSTR " reassoc=%d status=%u ie_len=%u",
 ++		   MAC2STR(addr), reassoc, status, (unsigned int) len);
 ++	res = wpa_driver_nl80211_send_mlme(bss, (const u8 *) mgmt, frame_len,
-++					   1, 0, 0, 0, 0, NULL, 0, 0,
-++					   NL80211_DRV_LINK_ID_NA);
+++					   1, 0, 0, 0, 0, NULL, 0, NULL, 0,
+++					   NL80211_DRV_LINK_ID_NA, false);
 ++	if (res < 0)
 ++		wpa_printf(MSG_ERROR,
 ++			   "nl80211: sta_assoc send_mlme failed (%d)", res);
@@ -396,7 +396,7 @@ index 0000000..ef32995
 + static int nl80211_put_basic_rates(struct nl_msg *msg, const int *basic_rates)
 + {
 + 	u8 rates[NL80211_MAX_SUPP_RATES];
-+@@ -6051,6 +6093,7 @@
++@@ -6249,6 +6291,7 @@
 + 		u32 flags = 0;
 + 
 + 		if (params->key_mgmt_suites & (WPA_KEY_MGMT_SAE |
@@ -404,7 +404,7 @@ index 0000000..ef32995
 + 					       WPA_KEY_MGMT_SAE_EXT_KEY)) {
 + 			/* Add the previously used flag attribute to support
 + 			 * older kernel versions and the newer flag bit for
-+@@ -17198,6 +17241,7 @@
++@@ -18054,6 +18097,7 @@
 + 	.send_mlme = driver_nl80211_send_mlme,
 + 	.get_hw_feature_data = nl80211_get_hw_feature_data,
 + 	.sta_add = wpa_driver_nl80211_sta_add,
@@ -414,7 +414,7 @@ index 0000000..ef32995
 + 	.hapd_send_eapol = wpa_driver_nl80211_hapd_send_eapol,
 +--- a/src/ap/drv_callbacks.c
 ++++ b/src/ap/drv_callbacks.c
-+@@ -346,6 +346,7 @@
++@@ -347,6 +347,7 @@
 + 	struct hostapd_iface *iface = hapd->iface;
 + #endif /* CONFIG_OWE */
 + 	bool updated = false;
@@ -422,7 +422,7 @@ index 0000000..ef32995
 + 	bool driver_acl;
 + 	struct hostapd_ubus_request req = {
 + 		.type = HOSTAPD_UBUS_ASSOC_REQ,
-+@@ -440,6 +441,22 @@
++@@ -441,6 +442,22 @@
 + 		}
 + 	}
 + 
@@ -444,8 +444,8 @@ index 0000000..ef32995
 ++
 + 	if (hapd->conf->wpa && check_sa_query_need(hapd, sta)) {
 + 		status = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
-+ 		p = hostapd_eid_assoc_comeback_time(hapd, sta, p);
-+@@ -839,7 +856,9 @@
++ 		p = hostapd_eid_assoc_comeback_time(hapd, sta, p, end);
++@@ -840,7 +857,9 @@
 + 					!elems.rsnxe, reassoc, sta->vlan_id);
 + 	if (!p) {
 + 		wpa_printf(MSG_DEBUG, "FT: Failed to write AssocResp IEs");
@@ -456,7 +456,7 @@ index 0000000..ef32995
 + 	}
 + #endif /* CONFIG_IEEE80211R_AP */
 + 
-+@@ -987,24 +1006,40 @@
++@@ -988,24 +1007,40 @@
 + 		      sizeof(sta->rrm_enabled_capa));
 + 
 + #if defined(CONFIG_IEEE80211R_AP) || defined(CONFIG_FILS) || defined(CONFIG_OWE)
@@ -507,7 +507,7 @@ index 0000000..ef32995
 + 
 + #ifdef CONFIG_IEEE80211BE
 + 	if (hostapd_process_assoc_ml_info(hapd, sta, req_ies, req_ies_len,
-+@@ -1019,7 +1054,9 @@
++@@ -1020,7 +1055,9 @@
 + 	if (updated)
 + 		ap_sta_set_authorized_event(hapd, sta, 1);
 + 
@@ -520,10 +520,10 @@ index 0000000..ef32995
 + 	else if (sta->auth_alg == WLAN_AUTH_FILS_SK ||
 +--- a/src/ap/wpa_auth_ft.c
 ++++ b/src/ap/wpa_auth_ft.c
-+@@ -3380,7 +3380,8 @@
-+ 	sm->pairwise = pairwise;
-+ 	sm->PTK_valid = true;
-+ 	sm->tk_already_set = false;
++@@ -3942,7 +3942,8 @@
++ 			   " at the reassociation", MAC2STR(sm->addr));
++ 	else
++ #endif /* CONFIG_IEEE80211BE */
 +-	wpa_ft_install_ptk(sm, 0);
 ++	if (sm->wpa_auth->conf.ap_mlme)
 ++		wpa_ft_install_ptk(sm, 0);
